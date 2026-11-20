@@ -43,6 +43,7 @@ else:
     from flag_gems import flash_attn_varlen_func, flash_mla
 
 logger = init_logger(__name__)
+_native16_prefill_reported = False
 
 
 class MLAFLBackend(MLACommonBackend):
@@ -669,10 +670,8 @@ class FlagGemsSparseMLAImpl(SparseMLAAttentionImpl[FlagGemsSparseMLAMetadata]):
         layer: AttentionLayer,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         del layer
-        if isinstance(q, tuple):
-            q_nope, q_pe = q
-            q = q_nope if q_pe.shape[-1] == 0 else self._concat_query(q_nope, q_pe)
-        num_tokens = q.shape[0]
+        query_pair = q if isinstance(q, tuple) else None
+        num_tokens = query_pair[0].shape[0] if query_pair is not None else q.shape[0]
         if self.topk_indices_buffer is None:
             raise RuntimeError("Sparse MLA requires the indexer's top-k buffer")
         request_topk = self.topk_indices_buffer[:num_tokens]
@@ -687,6 +686,30 @@ class FlagGemsSparseMLAImpl(SparseMLAAttentionImpl[FlagGemsSparseMLAMetadata]):
         cache = contiguous_copy(kv_c_and_k_pe_cache).view(
             -1, 1, kv_c_and_k_pe_cache.shape[-1]
         )
+        if query_pair is not None:
+            q_nope, q_pe = query_pair
+            from flaggems_vllm.runtime.backend._thead.fused.native_head16_sparse_mla import (
+                flash_mla_sparse_fwd_split_q,
+                supports,
+            )
+
+            from vllm_fl.utils import use_flaggems_op
+
+            indices = physical_topk.unsqueeze(1).contiguous()
+            lengths = valid_lengths.contiguous()
+            if num_tokens > 64 and use_flaggems_op("flash_mla_sparse_fwd") and supports(
+                q_nope, q_pe, cache, indices, lengths
+            ):
+                output = flash_mla_sparse_fwd_split_q(
+                    q_nope, q_pe, cache, indices, self.softmax_scale,
+                    d_v=self.kv_lora_rank, topk_length=lengths,
+                )[0]
+                global _native16_prefill_reported
+                if not _native16_prefill_reported:
+                    print("Thead native16 MLA prefill hit", flush=True)
+                    _native16_prefill_reported = True
+                return output[:, :q_nope.shape[1]], None
+            q = q_nope if q_pe.shape[-1] == 0 else self._concat_query(q_nope, q_pe)
         actual_heads = q.shape[1]
         padded_heads = 64 if actual_heads <= 64 else 128
         q_padded = pad_attention_heads(q, padded_heads)

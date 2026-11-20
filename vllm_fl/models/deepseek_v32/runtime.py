@@ -22,7 +22,52 @@ _FINGERPRINT = (
 )
 
 
+_INT8_W8A8 = False
+
+
+def _restore_native_triton_scaled_mm():
+    """Undo the FlagGems scaled_mm override for INT8.
+
+    PPU FlagGems' scaled_mm implements FP8 only, so routing vLLM's
+    triton_scaled_mm there makes every INT8 GEMM raise and fall back. vLLM's
+    own pure-Triton INT8 kernel is the supported path on this platform.
+    """
+    import sys
+
+    import vllm.model_executor.kernels.linear.scaled_mm.triton as mm_mod
+
+    current = getattr(mm_mod, "triton_scaled_mm", None)
+    original = getattr(current, "_fl_original", None)
+    if original is None:
+        return
+    mm_mod.triton_scaled_mm = original
+    for module in list(sys.modules.values()):
+        if module is not None and getattr(module, "triton_scaled_mm", None) is current:
+            module.triton_scaled_mm = original
+
+
+def _enable_ppu_int8_routing():
+    """Enable sunrise/PTPU native INT8 routing on PPU 810E.
+
+    The plugin gates these patches on device_type == "ptpu", but PPU 810E
+    reports device_type == "cuda", so compressed-tensors W8A8 never gets the
+    Triton activation-quant / INT8 kernel routing.
+    """
+    from vllm_fl.dispatch.backends.vendor.sunrise.patches import patch_int8_native
+
+    ok_kernel = patch_int8_native._register_oot_int8_kernel()
+    ok_quant = patch_int8_native._patch_scaled_int8_quant()
+    ok_moe_act = patch_int8_native._patch_moe_per_token_quant_int8()
+    patch_int8_native._patch_int8_moe_oracle()
+    patch_int8_native._ensure_dynamic_w8a8_quant_config()
+    _restore_native_triton_scaled_mm()
+    if not (ok_kernel and ok_quant and ok_moe_act):
+        raise RuntimeError("PPU INT8 W8A8 routing could not be installed")
+
+
 def _apply():
+    if _INT8_W8A8:
+        _enable_ppu_int8_routing()
     from vllm import _custom_ops
     from vllm.model_executor.models import deepseek_v2
     from vllm.model_executor.layers.attention import mla_attention
@@ -109,12 +154,30 @@ def _provider(vllm_config):
     # public long-sequence operators and the bounded8MiB indexer workspace.
     long_context = os.environ.get("VLLM_FL_PPU_BF16_LONG_CONTEXT_EVAL", "0") == "1"
     context_limit = 65536 if long_context else 8192
-    if model.quantization is not None or not 1 <= model.max_model_len <= context_limit:
+    quant = getattr(model, "quantization", None)
+    int8_w8a8 = False
+    if quant is not None:
+        qc = getattr(model.hf_config, "quantization_config", None) or {}
+        groups = qc.get("config_groups", {}) if isinstance(qc, dict) else {}
+        int8_w8a8 = quant == "compressed-tensors" and any(
+            (g.get("weights") or {}).get("type") == "int"
+            and (g.get("weights") or {}).get("num_bits") == 8
+            and (g.get("input_activations") or {}).get("type") == "int"
+            and (g.get("input_activations") or {}).get("num_bits") == 8
+            for g in groups.values()
+        )
+    if (quant is not None and not int8_w8a8) or not 1 <= model.max_model_len <= context_limit:
         raise ValueError(
-            f"PPU BF16 DSA context requires unquantized1..{context_limit} tokens"
+            f"PPU BF16 DSA context requires BF16 or INT8 W8A8 weights, 1..{context_limit} tokens"
         )
     graph_enabled = os.environ.get("VLLM_FL_PPU_BF16_PIECEWISE_GRAPH", "0") == "1"
     long_admission_limit = 48 if graph_enabled else 32
+    if (
+        graph_enabled
+        and not model.enforce_eager
+        and 64 in (vllm_config.compilation_config.cudagraph_capture_sizes or ())
+    ):
+        long_admission_limit = 64
     if (
         long_context
         and vllm_config.scheduler_config.max_num_seqs > long_admission_limit
@@ -155,6 +218,8 @@ def _provider(vllm_config):
             raise ValueError(
                 "PPU BF16 DSA graph requires VLLM_COMPILE/PIECEWISE with indexer and TP collectives excluded"
             )
+    global _INT8_W8A8
+    _INT8_W8A8 = int8_w8a8
     ops = ("moe_align_block_size", "invoke_fused_moe_triton_kernel")
     return ActivationPlan(
         name="deepseek_v32_ppu_bf16",

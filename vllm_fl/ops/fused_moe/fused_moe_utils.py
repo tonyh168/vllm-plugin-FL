@@ -39,6 +39,9 @@ _fused_experts = CachedOp("fused_experts")
 logger = init_logger(__name__)
 
 
+_prefill_up_silu_reported = False
+
+
 def _get_current_platform():
     """Resolve the platform after OOT plugin activation, not at import time."""
     from vllm.platforms import current_platform
@@ -610,7 +613,7 @@ class TritonExpertsFL(TritonExperts):
         )
 
         used_thead_up_silu = False
-        if (
+        can_fuse_thead_up_silu = (
             getattr(runtime_platform, "vendor_name", None) == "thead"
             and self._lora_context is None
             and activation == MoEActivation.SILU
@@ -636,6 +639,9 @@ class TritonExpertsFL(TritonExperts):
             and w1.shape == (256, 512, 4096)
             and w2.shape == (256, 4096, 256)
             and w2.dtype == torch.bfloat16
+        )
+        if (
+            can_fuse_thead_up_silu
             and config.get("BLOCK_SIZE_M") == 16
             and config.get("BLOCK_SIZE_N") == 64
             and config.get("BLOCK_SIZE_K") == 128
@@ -656,6 +662,17 @@ class TritonExpertsFL(TritonExperts):
                 expert_ids,
                 num_tokens_post_padded,
             )
+        if can_fuse_thead_up_silu and not used_thead_up_silu and 256 <= num_tokens <= 4096:
+            from vllm_fl.ops.fused_moe.prefill_up_silu import prefill_up_silu, supports
+
+            arrays = (sorted_token_ids, expert_ids, num_tokens_post_padded)
+            if supports(hidden_states, w1, intermediate_cache2, arrays, config):
+                prefill_up_silu(hidden_states, w1, intermediate_cache2, arrays, config, paired=True)
+                used_thead_up_silu = True
+                global _prefill_up_silu_reported
+                if not _prefill_up_silu_reported:
+                    print("Thead paired G1+SiLU prefill hit", flush=True)
+                    _prefill_up_silu_reported = True
         if not used_thead_up_silu:
             _invoke_fused_moe_triton_kernel(
                 hidden_states,

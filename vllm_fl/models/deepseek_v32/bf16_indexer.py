@@ -95,7 +95,7 @@ def _query_chunk_tokens(max_context_len):
     return min(_INDEXER_QUERY_CHUNK_TOKENS, (8 * 1024 * 1024) // (4 * max_context_len))
 
 
-def paged_topk(q, cache, weights, contexts, block_table, topk, max_context_len):
+def paged_topk(q, cache, weights, contexts, block_table, topk, max_context_len, *, compact_output=False):
     """Return logical token indices; invalid and future positions stay -1."""
     from flag_gems import sort as gems_sort
     from flag_gems import topk as gems_topk
@@ -113,7 +113,12 @@ def paged_topk(q, cache, weights, contexts, block_table, topk, max_context_len):
     # decode steps within a physical page, while context_lens still masks every
     # future position to -inf. This avoids a new JIT specialization per token.
     max_context_len = ((max_context_len + 63) // 64) * 64
-    output = torch.full((q.shape[0], topk), -1, dtype=torch.int32, device=q.device)
+    if compact_output:
+        if topk != 2048 or not 2048 < max_context_len <= 5120:
+            raise ValueError("Compact indexer output requires logical indices in [-1, 5119]")
+        output = torch.empty((q.shape[0], topk), dtype=torch.int16, device=q.device)
+    else:
+        output = torch.full((q.shape[0], topk), -1, dtype=torch.int32, device=q.device)
     width = min(topk, max_context_len)
     if width == 0:
         return output
@@ -132,8 +137,13 @@ def paged_topk(q, cache, weights, contexts, block_table, topk, max_context_len):
             clean_logits=True,
         )
         if max_context_len > topk and supports(logits, width):
-            output[start:end, :width] = persistent_topk_indices(logits, width)
+            if compact_output:
+                persistent_topk_indices(logits, width, out=output[start:end])
+            else:
+                output[start:end, :width] = persistent_topk_indices(logits, width)
             continue
+        if compact_output:
+            raise RuntimeError("Compact indexer output requires the existing private radix path")
         if max_context_len > topk:
             # PPU compilation of a monolithic bitonic TopK above 2048 keys
             # exceeds the engine RPC deadline. Public radix sort has bounded

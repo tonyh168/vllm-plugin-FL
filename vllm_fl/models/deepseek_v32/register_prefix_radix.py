@@ -84,16 +84,20 @@ def supports(x, k=2048):
         and x.dtype == torch.float32
         and x.device.type == "cuda"
         and x.is_contiguous()
-        and 0 <= x.shape[0] <= 64
+        and 0 <= x.shape[0] <= 256
         and 2048 < x.shape[1] <= 8192
     )
 
 
-def persistent_topk_indices(x, k=2048):
+def persistent_topk_indices(x, k=2048, *, out=None):
     if not supports(x, k):
-        raise NotImplementedError("Thead contiguous F32 M0..64/N2049..8192/k2048 only")
+        raise NotImplementedError("Thead contiguous F32 M0..256/N2049..8192/k2048 only")
     rows, width = x.shape
-    out = torch.empty((rows, 2048), dtype=torch.int32, device=x.device)
+    if out is None:
+        out = torch.empty((rows, 2048), dtype=torch.int32, device=x.device)
+    elif (out.shape != (rows, 2048) or out.dtype != torch.int16
+          or out.device != x.device or not out.is_contiguous()):
+        raise ValueError("Compact radix output must be contiguous int16 on the same device")
     if not rows:
         return out
     p0 = torch.empty((rows, 8192), dtype=torch.int32, device=x.device)
