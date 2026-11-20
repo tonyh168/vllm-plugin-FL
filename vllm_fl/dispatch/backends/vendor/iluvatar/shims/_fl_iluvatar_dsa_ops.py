@@ -107,6 +107,29 @@ def _install_indexer_hook() -> bool:
     return True
 
 
+def _patch_weak_ref() -> bool:
+    """Bind ``_C::weak_ref_tensor`` to the Iluvatar borrowed-storage helper.
+
+    The empty wheel registers only a CompositeImplicitAutograd placeholder that
+    raises; PIECEWISE capture wraps every op argument with ``weak_ref_tensor``
+    and would abort before the graph is built.
+    """
+    from vllm_fl.dispatch.backends.vendor.iluvatar.graph import (
+        _weak_ref_iluvatar_tensor,
+    )
+
+    lib = _lib("_C")
+    try:
+        lib.impl("weak_ref_tensor", _weak_ref_iluvatar_tensor, "CUDA")
+    except Exception as exc:
+        logger.warning(
+            "[vllm_fl][iluvatar] weak_ref_tensor impl not installed: %s", exc
+        )
+        return False
+    print("[vllm_fl][iluvatar] _C.weak_ref_tensor -> borrowed-storage helper")
+    return True
+
+
 def _register(lib, name, fn) -> bool:
     try:
         lib.impl(name, fn, "CUDA")
@@ -172,6 +195,10 @@ def patch() -> bool:
             + ", ".join(installed)
         )
     _install_indexer_hook()
+    try:
+        _patch_weak_ref()
+    except Exception as exc:
+        logger.warning("[vllm_fl][iluvatar] weak_ref patch failed: %s", exc)
     _PATCHED = bool(installed)
     return _PATCHED
 
