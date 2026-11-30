@@ -377,6 +377,10 @@ def register_model():
 
         install_worker_cleanup()
 
+        # Ported from xing4.1-285b-iluvatar: bind sparse-MLA ops to
+        # FlagGems-vllm and relax the compressed-tensors capability gate.
+        from vllm_fl.dispatch.backends.vendor.iluvatar import shims  # noqa: F401
+
     if vendor_name != "nvidia":
         # NVIDIA's native vLLM 0.32 already preserves packed GDN beta precision.
         _register_gdn_packed_decode_patch()
